@@ -59,7 +59,7 @@ def aggregate_graph(A,communities_assigned):
                 A_next[cu_new][cv_new] += w
     return A_next,dense_comm
 #%%
-def moving_at_level(A,k,m,communities_assigned,tot,tolerance=1e-12):
+def moving_at_level(A,k,m,communities_assigned,tot,gamma=1.0,tolerance=1e-12):
     n=len(A)
     if m==0:
         return False
@@ -89,6 +89,7 @@ def moving_at_level(A,k,m,communities_assigned,tot,tolerance=1e-12):
                     tot_cu=tot_cu,
                     cu=cu,
                     cv=cv,
+                    gamma=gamma
                 )
                 if delta > best_delta:
                     best_delta = delta
@@ -107,13 +108,14 @@ def moving_at_level(A,k,m,communities_assigned,tot,tolerance=1e-12):
 import random
 
 
-def refine_partition(A, k, m, P):
+def refine_partition(A, k, m, P,gamma=1.0,seed=2137):
     n = len(A)
     R = list(range(n))
     totR = k.copy()
     size = [1] * n
     order = list(range(n))
-    random.shuffle(order)
+    rng=random.Random(seed)
+    rng.shuffle(order)
     for i in order:
         if size[R[i]] > 1 or k[i] == 0:
             continue
@@ -122,7 +124,7 @@ def refine_partition(A, k, m, P):
         for c, k_i_to_c in w.items():
             if c == R[i] or P[c] != P[i]:
                 continue
-            d = DeltaQ(k[i], m, k_i_to_c, 0.0, totR[c], totR[i], R[i], c)
+            d = DeltaQ(k[i], m, k_i_to_c, 0.0, totR[c], totR[i], R[i], c,gamma)
             if d > best_d:
                 best_c, best_d = c, d
         if best_c != R[i]:
@@ -132,7 +134,7 @@ def refine_partition(A, k, m, P):
             size[old] -= 1;    size[best_c] += 1
     return R
 #%%
-def louvain_method(G):
+def louvain_method(G,gamma=1.0,seed=2137):
     nodes=list(G.nodes())
     A= nx.to_numpy_array(G, nodelist=nodes)
     k = A.sum(axis=1) #sum wag
@@ -142,7 +144,7 @@ def louvain_method(G):
     tot=k.copy()
     level_assignments = []
     while True:
-        moved=moving_at_level(A,k,m,communities_assigned,tot)
+        moved=moving_at_level(A,k,m,communities_assigned,tot,gamma)
         A_next, dense_comm = aggregate_graph(A, communities_assigned)
         level_assignments.append(dense_comm)
         if not moved:
@@ -164,7 +166,7 @@ def louvain_method(G):
 
 
 #%%
-def leiden_method(G):
+def leiden_method(G,gamma=1.0,seed=2137):
     nodes = list(G.nodes())
     A = nx.to_numpy_array(G, nodelist=nodes)
     k = A.sum(axis=1)
@@ -174,10 +176,11 @@ def leiden_method(G):
     tot = k.copy()
     level_assignments = []
     while True:
-        moving_at_level(A, k, m, communities_assigned, tot)
+        moving_at_level(A, k, m, communities_assigned, tot,gamma)
         if len(set(communities_assigned)) == len(A):
             break
-        refined = refine_partition(A, k, m, communities_assigned)
+        level_seed = seed * 100_003 + np.random.randint(0,100)
+        refined = refine_partition(A, k, m, communities_assigned,gamma,seed=level_seed)
         A_next, dense_comm = aggregate_graph(A, refined)
         if len(A_next) == len(A):
             break
@@ -204,3 +207,106 @@ def leiden_method(G):
         final_labels.append(communities_assigned[cid])
 
     return {node: cid for node, cid in zip(nodes, final_labels)}
+#written by llm (all below this point)
+import matplotlib.pyplot as plt
+
+def find_gamma_for_k(G, target_k, low=0.05, high=5.0, steps=12, method="leiden"):
+    solver = leiden_method if method == "leiden" else louvain_method
+    best_gamma = 1.0
+    best_diff = float("inf")
+
+    for _ in range(steps):
+        mid = 0.5 * (low + high)
+        part = solver(G, gamma=mid)
+        k_found = len(set(part.values()))
+        diff = abs(k_found - target_k)
+        if diff < best_diff:
+            best_diff = diff
+            best_gamma = mid
+        if k_found > target_k:
+            high = mid
+        else:
+            low = mid
+
+    return best_gamma
+def plot_communities(G, partition, title="Louvain Communities", pos=None):
+    if pos is None:
+        pos = nx.spring_layout(G, seed=42)
+
+    unique_comms = sorted(set(partition.values()))
+    color_map = {cid: idx for idx, cid in enumerate(unique_comms)}
+    node_colors = [color_map[partition[node]] for node in G.nodes()]
+
+    plt.figure(figsize=(8, 6))
+    nx.draw_networkx_edges(G, pos, alpha=0.35, width=1.0)
+    nx.draw_networkx_nodes(
+        G,
+        pos,
+        node_color=node_colors,
+        cmap=plt.cm.tab20,
+        node_size=300,
+        edgecolors="black",
+        linewidths=0.8,
+    )
+    nx.draw_networkx_labels(G, pos, font_size=9)
+
+    plt.title(f"{title} ({len(unique_comms)} communities)")
+    plt.axis("off")
+    plt.tight_layout()
+    plt.show()
+#also written by llm, helper tools used only in eda to validate the sensibility of methods,
+# but not in final clustering
+def evaluate_seed_consensus(G, gamma=1.0, n_runs=30, base_seed=0, method="leiden"):
+    solver = leiden_method if method == "leiden" else louvain_method
+    nodes = list(G.nodes())
+    seeds = [base_seed + i for i in range(n_runs)]
+
+    labels_list = []
+    n_comms = []
+    for s in seeds:
+        part = solver(G, gamma=gamma, seed=s) if method == "leiden" else solver(G, gamma=gamma)
+        vec = [part[node] for node in nodes]
+        labels_list.append(vec)
+        n_comms.append(len(set(vec)))
+
+    ari_mat = np.ones((n_runs, n_runs), dtype=float)
+    nmi_mat = np.ones((n_runs, n_runs), dtype=float)
+    ari_vals = []
+    nmi_vals = []
+
+    for i in range(n_runs):
+        for j in range(i + 1, n_runs):
+            ari = skm.adjusted_rand_score(labels_list[i], labels_list[j])
+            nmi = skm.normalized_mutual_info_score(labels_list[i], labels_list[j])
+            ari_mat[i, j] = ari_mat[j, i] = ari
+            nmi_mat[i, j] = nmi_mat[j, i] = nmi
+            ari_vals.append(ari)
+            nmi_vals.append(nmi)
+
+    summary = {
+        "gamma": gamma,
+        "n_runs": n_runs,
+        "k_mean": float(np.mean(n_comms)),
+        "k_std": float(np.std(n_comms)),
+        "ari_mean": float(np.mean(ari_vals)) if ari_vals else 1.0,
+        "ari_std": float(np.std(ari_vals)) if ari_vals else 0.0,
+        "nmi_mean": float(np.mean(nmi_vals)) if nmi_vals else 1.0,
+        "nmi_std": float(np.std(nmi_vals)) if nmi_vals else 0.0,
+    }
+    return summary, ari_mat, nmi_mat, labels_list
+
+
+def plot_consensus_matrices(ari_mat, nmi_mat, gamma):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    for ax, mat, title in zip(
+        axes,
+        [ari_mat, nmi_mat],
+        [f"Pairwise ARI (γ={gamma})", f"Pairwise NMI (γ={gamma})"],
+    ):
+        im = ax.imshow(mat, vmin=0.0, vmax=1.0, cmap="viridis")
+        ax.set_title(title)
+        ax.set_xlabel("Run index")
+        ax.set_ylabel("Run index")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    plt.tight_layout()
+    plt.show()
